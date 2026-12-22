@@ -182,7 +182,7 @@ impl ProcessManager {
         );
         let mut callbacks = std::mem::take(&mut process.callbacks);
         let cancel_timeout = process.cancel_timeout;
-        let (callback_tx, mut callback_rx) = mpsc::unbounded_channel();
+        let (callback_tx, mut callback_rx) = mpsc::channel(1024);
 
         let cancel_token = self.cancel_token.child_token();
 
@@ -234,7 +234,7 @@ impl ProcessManager {
             }
         });
         if let Some(on_start) = &callbacks.on_start {
-            let _ = callback_tx.send(on_start(self.clone(), key, false));
+            let _ = callback_tx.send(on_start(self.clone(), key, false)).await;
         }
         tokio::spawn(self.clone().process_loop(
             key,
@@ -358,7 +358,7 @@ impl ProcessManager {
         cancel_token: CancellationToken,
         mut command: Child,
         callbacks: ProcessCallbacks,
-        callback_tx: mpsc::UnboundedSender<ReturnFuture>,
+        callback_tx: mpsc::Sender<ReturnFuture>,
         mut stdin_rx: mpsc::Receiver<Cow<'static, [u8]>>,
     ) {
         let (mut stdout, mut stderr) = match (command.stdout.take(), command.stderr.take()) {
@@ -377,6 +377,8 @@ impl ProcessManager {
             .take()
             .expect("No stdin in process, even though we should be piping it");
         let mut started = Instant::now();
+        let mut lines_dropped = 0;
+        let mut last_warning = None;
         loop {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
@@ -449,12 +451,24 @@ impl ProcessManager {
                 }
                 Ok(Some(stdout_line)) = stdout.next_line() => {
                     if let Some(on_stdout) = &callbacks.on_stdout {
-                        let _ = callback_tx.send(on_stdout(self.clone(), key, stdout_line));
+                        tokio::task::coop::consume_budget().await;
+                        if let Ok(permit) = callback_tx.try_reserve() {
+                            warn_lines_dropped(&mut lines_dropped, &mut last_warning, key);
+                            permit.send(on_stdout(self.clone(), key, stdout_line));
+                        } else {
+                            lines_dropped += 1;
+                        }
                     }
                 }
                 Ok(Some(stderr_line)) = stderr.next_line() => {
                     if let Some(on_stderr) = &callbacks.on_stderr {
-                        let _ = callback_tx.send(on_stderr(self.clone(), key, stderr_line));
+                        tokio::task::coop::consume_budget().await;
+                        if let Ok(permit) = callback_tx.try_reserve() {
+                            warn_lines_dropped(&mut lines_dropped, &mut last_warning, key);
+                            permit.send(on_stderr(self.clone(), key, stderr_line));
+                        } else {
+                            lines_dropped += 1;
+                        }
                     }
                 }
                 ret = command.wait() => {
@@ -510,7 +524,7 @@ impl ProcessManager {
                                     .take()
                                     .expect("No stdin in process, even though we should be piping it");
                                 if let Some(on_start) = &callbacks.on_start {
-                                    let _ = callback_tx.send(on_start(self.clone(), key, true));
+                                    let _ = callback_tx.send(on_start(self.clone(), key, true)).await;
                                 }
                                 continue;
                             }
@@ -588,6 +602,20 @@ impl ProcessManager {
     }
 
     // TODO methods for modifying other process data
+}
+
+fn warn_lines_dropped(
+    lines_dropped: &mut usize,
+    last_warning: &mut Option<Instant>,
+    key: ProcessKey,
+) {
+    if *lines_dropped > 0
+        && last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+    {
+        warn!("dropped {lines_dropped} lines of output from process '{key:?}'");
+        *lines_dropped = 0;
+        *last_warning = Some(Instant::now());
+    }
 }
 
 struct ProcessData {
