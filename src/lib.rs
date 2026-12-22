@@ -12,7 +12,7 @@ use self::{
     process::{Process, ProcessCallbacks, ReturnFuture},
 };
 
-use rand::Rng;
+use rand::RngExt;
 use slotmap::{SlotMap, new_key_type};
 use std::{
     borrow::Cow,
